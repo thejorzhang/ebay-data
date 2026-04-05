@@ -1,4 +1,5 @@
 .DS_Store
+data/.DS_Store
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -6,3 +7,12 @@ __pycache__/
 .mplconfig/
 .codex/
 logs/
+
+# Generated scrape artifacts and debug output
+data/raw/browser_debug/
+data/raw/*probe.csv
+data/raw/ebay_*.csv
+data/processed/queries.csv
+data/processed/scrape_run_log*.csv
+data/processed/ebay_cleaned_comps.csv
+data/processed/ebay_rejected_rows.csv

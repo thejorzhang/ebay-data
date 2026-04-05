@@ -1,0 +1,21 @@
+cutoff_mode=per_query (keeping newer listings only per query_id when existing rows are found)
+[1/9] query_cutoff_sold_date=2026-04-01 query_id=base-set|1|pascal-siakam
+[1/9] base-set|1|pascal-siakam -> 0 raw rows
+[2/9] query_cutoff_sold_date=2026-03-31 query_id=base-set|2|zaccharie-risacher
+[2/9] base-set|2|zaccharie-risacher -> 0 raw rows
+[3/9] query_cutoff_sold_date=2026-03-31 query_id=base-set|3|tyrese-haliburton
+[3/9] base-set|3|tyrese-haliburton -> 0 raw rows
+[4/9] query_cutoff_sold_date=2026-04-01 query_id=base-set|4|ty-jerome
+[4/9] base-set|4|ty-jerome -> 0 raw rows
+[5/9] query_cutoff_sold_date=2026-04-01 query_id=base-set|5|trae-young
+[5/9] base-set|5|trae-young -> 0 raw rows
+[6/9] query_cutoff_sold_date=2026-03-30 query_id=base-set|6|tobias-harris
+[6/9] base-set|6|tobias-harris -> 0 raw rows
+[7/9] query_cutoff_sold_date=2026-03-31 query_id=base-set|7|tim-hardaway-jr
+[7/9] base-set|7|tim-hardaway-jr -> 0 raw rows
+[8/9] query_cutoff_sold_date=2026-03-14 query_id=base-set|8|tidjane-sala-n
+[8/9] base-set|8|tidjane-sala-n -> 0 raw rows
+[9/9] query_cutoff_sold_date=2026-04-01 query_id=base-set|9|terance-mann
+[9/9] base-set|9|terance-mann -> 0 raw rows
+wrote 5561 rows -> /Users/jordanzhang/Workspace/Chrome analysis/data/raw/ebay_raw_listings.csv
+quality_flags=HIGH_ZERO_RATE:1.00|ABRUPT_ROW_DROP

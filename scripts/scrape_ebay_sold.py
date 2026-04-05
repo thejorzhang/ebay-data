@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
+import http.cookiejar
 import csv
 import html
 import http.client
@@ -12,153 +15,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone, date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+from scraper_status import build_status_payload, looks_like_challenge, stop_requested, write_status_json
 
 
 MONEY_RE = re.compile(r"(?:US\s*)?\$\s*([0-9,]+(?:\.[0-9]{2})?)", re.IGNORECASE)
 ITEM_BLOCK_RE = re.compile(r'<li[^>]*\bid=item[0-9a-f]+[^>]*\bclass="[^"]*s-card[^"]*"', re.IGNORECASE)
-SERIAL_RE = re.compile(r"(?<!\d)(\d{1,4})\s*/\s*(\d{1,5})(?!\d)")
-
-# Parallel names sourced from the official Topps odds sheet.
-# Order matters: more specific patterns should come first.
-PARALLEL_PATTERNS: list[tuple[str, str, str]] = [
-    ("first day issue tri-color", "First Day Issue Tri-Color Refractor", "numbered"),
-    ("first day issue silver", "First Day Issue Silver Refractor", "numbered"),
-    ("white geometric", "White Geometric Refractor", "numbered"),
-    ("red geometric", "Red Geometric Refractor", "numbered"),
-    ("black geometric", "Black Geometric Refractor", "numbered"),
-    ("orange geometric", "Orange Geometric Refractor", "numbered"),
-    ("gold geometric", "Gold Geometric Refractor", "numbered"),
-    ("red basketball", "Red Basketball Refractor", "numbered"),
-    ("black basketball", "Black Basketball Refractor", "numbered"),
-    ("orange basketball", "Orange Basketball Refractor", "numbered"),
-    ("gold basketball", "Gold Basketball Refractor", "numbered"),
-    ("purple basketball", "Purple Basketball Refractor", "numbered"),
-    ("green basketball", "Green Basketball Refractor", "numbered"),
-    ("blue basketball", "Blue Basketball Refractor", "numbered"),
-    ("aqua basketball", "Aqua Basketball Refractor", "numbered"),
-    ("yellow basketball", "Yellow Basketball Refractor", "numbered"),
-    ("red raywave", "Red RayWave Refractor", "numbered"),
-    ("black raywave", "Black RayWave Refractor", "numbered"),
-    ("orange raywave", "Orange RayWave Refractor", "numbered"),
-    ("gold raywave", "Gold RayWave Refractor", "numbered"),
-    ("purple raywave", "Purple RayWave Refractor", "numbered"),
-    ("green raywave", "Green RayWave Refractor", "numbered"),
-    ("blue raywave", "Blue RayWave Refractor", "numbered"),
-    ("aqua raywave", "Aqua RayWave Refractor", "numbered"),
-    ("yellow raywave", "Yellow RayWave Refractor", "numbered"),
-    ("red wave", "Red Wave Refractor", "numbered"),
-    ("black wave", "Black Wave Refractor", "numbered"),
-    ("orange wave", "Orange Wave Refractor", "numbered"),
-    ("gold wave", "Gold Wave Refractor", "numbered"),
-    ("purple wave", "Purple Wave Refractor", "numbered"),
-    ("green wave", "Green Wave Refractor", "numbered"),
-    ("blue wave", "Blue Wave Refractor", "numbered"),
-    ("red pulsar", "Red Pulsar Refractor", "numbered"),
-    ("black pulsar", "Black Pulsar Refractor", "numbered"),
-    ("orange pulsar", "Orange Pulsar Refractor", "numbered"),
-    ("gold pulsar", "Gold Pulsar Refractor", "numbered"),
-    ("purple pulsar", "Purple Pulsar Refractor", "numbered"),
-    ("superfractor", "Superfractor", "numbered"),
-    ("frozenfractor", "Frozenfractor", "numbered"),
-    ("magenta", "Magenta Refractor", "numbered"),
-    ("teal", "Teal Refractor", "numbered"),
-    ("yellow", "Yellow Refractor", "numbered"),
-    ("aqua", "Aqua Refractor", "numbered"),
-    ("blue", "Blue Refractor", "numbered"),
-    ("green", "Green Refractor", "numbered"),
-    ("purple", "Purple Refractor", "numbered"),
-    ("gold", "Gold Refractor", "numbered"),
-    ("orange", "Orange Refractor", "numbered"),
-    ("black", "Black Refractor", "numbered"),
-    ("red", "Red Refractor", "numbered"),
-    ("raywave", "RayWave Refractor", "unnumbered"),
-    ("pulsar", "Pulsar Refractor", "unnumbered"),
-    ("skylight", "Skylight Refractor", "unnumbered"),
-    ("negative", "Negative Refractor", "unnumbered"),
-    ("prism", "Prism Refractor", "unnumbered"),
-    ("x-fractor", "X-Fractor", "unnumbered"),
-    ("xfractor", "X-Fractor", "unnumbered"),
-    ("wave", "Wave Refractor", "unnumbered"),
-    ("basketball refractor", "Basketball Refractor", "unnumbered"),
-    ("refractor", "Refractor", "unnumbered"),
-]
-
-PARALLEL_DENOM_MAP = {
-    "Magenta Refractor": "399",
-    "Teal Refractor": "299",
-    "Yellow Refractor": "275",
-    "Yellow Basketball Refractor": "275",
-    "Yellow RayWave Refractor": "275",
-    "Aqua Refractor": "199",
-    "Aqua Basketball Refractor": "199",
-    "Aqua RayWave Refractor": "199",
-    "Blue Refractor": "150",
-    "Blue Basketball Refractor": "150",
-    "Blue RayWave Refractor": "150",
-    "Blue Wave Refractor": "150",
-    "Green Refractor": "99",
-    "Green Basketball Refractor": "99",
-    "Green RayWave Refractor": "99",
-    "Green Wave Refractor": "99",
-    "Purple Refractor": "75",
-    "Purple Basketball Refractor": "75",
-    "Purple Pulsar Refractor": "75",
-    "Purple RayWave Refractor": "75",
-    "Purple Wave Refractor": "75",
-    "Gold Refractor": "50",
-    "Gold Basketball Refractor": "50",
-    "Gold Geometric Refractor": "50",
-    "Gold Pulsar Refractor": "50",
-    "Gold RayWave Refractor": "50",
-    "Gold Wave Refractor": "50",
-    "Orange Refractor": "25",
-    "Orange Basketball Refractor": "25",
-    "Orange Geometric Refractor": "25",
-    "Orange Pulsar Refractor": "25",
-    "Orange RayWave Refractor": "25",
-    "Orange Wave Refractor": "25",
-    "First Day Issue Silver Refractor": "12",
-    "Black Refractor": "10",
-    "Black Basketball Refractor": "10",
-    "Black Geometric Refractor": "10",
-    "Black Pulsar Refractor": "10",
-    "Black RayWave Refractor": "10",
-    "Black Wave Refractor": "10",
-    "First Day Issue Tri-Color Refractor": "8",
-    "Frozenfractor": "5",
-    "Red Refractor": "5",
-    "Red Basketball Refractor": "5",
-    "Red Geometric Refractor": "5",
-    "Red Pulsar Refractor": "5",
-    "Red RayWave Refractor": "5",
-    "Red Wave Refractor": "5",
-    "White Geometric Refractor": "2",
-    "Superfractor": "1",
-}
-DEFAULT_EXCLUDE_PHRASES = [
-    "u pick",
-    "u-pick",
-    "pick your card",
-    "pick from list",
-    "you pick",
-    "you choose",
-    "choose your",
-    "pyc",
-    "complete your set",
-    "complete your sets",
-    "updated ",
-    "all cards",
-    "from list",
-    "buy more save more",
-    "base singles",
-    "singles base",
-    "chaser",
-    "chasers",
-    "chase card",
-]
 
 
 def clean_text(value: str) -> str:
@@ -183,45 +48,9 @@ def parse_bid_count(value: str) -> str:
     return m.group(1).replace(",", "") if m else ""
 
 
-def extract_serial_pair(text: str) -> tuple[str, str]:
-    for m in SERIAL_RE.finditer(text or ""):
-        left = m.group(1).replace(",", "")
-        right = m.group(2).replace(",", "")
-        try:
-            n = int(left)
-            d = int(right)
-        except ValueError:
-            continue
-        if d <= 0:
-            continue
-        # Valid card serials are generally n <= d; this avoids year fragments like 2025/26.
-        if n <= d:
-            return left, right
-    return "", ""
-
-
-def detect_parallel(title: str) -> tuple[str, str, str, str]:
-    t = f" {title.lower()} "
-    serial_no, serial_denom = extract_serial_pair(title or "")
-
-    for needle, parallel_name, parallel_class in PARALLEL_PATTERNS:
-        if f" {needle} " in t:
-            if serial_denom == "":
-                serial_denom = PARALLEL_DENOM_MAP.get(parallel_name, "")
-            return parallel_name, parallel_class, serial_no, serial_denom
-
-    if serial_denom:
-        return "Unknown Numbered Parallel", "numbered", serial_no, serial_denom
-    return "Base", "base", "", ""
-
-
 def listing_id_from_url(url: str) -> str:
-    patterns = [
-        r"/itm/(?:[^/]+/)?(\d{9,15})",
-        r"/(\d{9,15})(?:\?|$)",
-    ]
-    for pat in patterns:
-        m = re.search(pat, url)
+    for pattern in (r"/itm/(?:[^/]+/)?(\d{9,15})", r"/(\d{9,15})(?:\?|$)"):
+        m = re.search(pattern, url)
         if m:
             return m.group(1)
     return ""
@@ -243,105 +72,80 @@ def listing_format(block_text: str) -> str:
     return "unknown"
 
 
-def should_skip_title(
-    title: str,
-    exclude_graded: bool,
-    exclude_lots: bool,
-    exclude_phrases: list[str],
-) -> bool:
-    t = title.lower()
-    if exclude_graded and any(x in t for x in [" psa ", " bgs ", " sgc ", " cgc ", " hga ", " beckett "]):
-        return True
-    if exclude_lots and (
-        re.search(r"\blots?\b", t)
-        or re.search(r"\bteam set\b", t)
-        or re.search(r"\bbreak\b", t)
-        or re.search(r"\bcase break\b", t)
-        or re.search(r"\bmystery pack\b", t)
-        or re.search(r"\b\d+\s*card\s*lot\b", t)
-        or re.search(r"^\s*\(?\d+\)?\s*x?\s*(card|cards)\b", t)
-    ):
-        return True
-    for phrase in exclude_phrases:
-        if phrase and phrase in t:
-            return True
-    return False
-
-
-def title_matches_card(card: dict[str, str], title: str, require_player: bool, require_cardno: bool) -> bool:
-    t = title.lower()
-    player = (card.get("player") or "").lower().strip()
-    card_no = (card.get("card_no") or "").lower().strip()
-
-    if require_player and player:
-        parts = [p for p in re.split(r"[\s\-.]+", player) if p]
-        last = parts[-1] if parts else ""
-        has_player = player in t or (last and last in t)
-        if not has_player:
-            return False
-
-    if require_cardno and card_no:
-        # Avoid matching card #1 to year strings like 2025.
-        has_card_no = re.search(rf"(?<![0-9]){re.escape(card_no)}(?![0-9])", t) is not None
-        if not has_card_no:
-            return False
-
-    return True
-
-
-def build_query(card: dict[str, str], year_prefix: str) -> str:
-    return f"{year_prefix} Topps Chrome Basketball {card['card_no']} {card['player']}"
-
-
-def build_query_without_card_no(card: dict[str, str], year_prefix: str) -> str:
-    return f"{year_prefix} Topps Chrome Basketball {card['player']}"
-
-
-def build_query_without_year(card: dict[str, str]) -> str:
-    return f"Topps Chrome Basketball {card['card_no']} {card['player']}"
-
-
-def build_url(query: str, page: int, auction_only: bool, fixed_only: bool) -> str:
+def build_url(query_text: str, page: int, listing_mode: str) -> str:
     params = {
-        "_nkw": query,
+        "_nkw": query_text,
         "LH_Sold": "1",
         "LH_Complete": "1",
         "_pgn": str(page),
         "_ipg": "240",
     }
-    if auction_only:
+    if listing_mode == "auction_only":
         params["LH_Auction"] = "1"
-    if fixed_only:
+    elif listing_mode == "fixed_only":
         params["LH_BIN"] = "1"
     return "https://www.ebay.com/sch/i.html?" + urllib.parse.urlencode(params)
 
 
-def fetch_html(
-    url: str,
-    ssl_context: ssl.SSLContext,
-    timeout_seconds: int = 30,
-    retries: int = 2,
-    retry_backoff_seconds: float = 1.0,
-    retry_jitter_seconds: float = 0.4,
-) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": (
+def build_http_opener(ssl_context: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    cookie_jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(cookie_jar),
+        urllib.request.HTTPSHandler(context=ssl_context),
+    )
+    opener.addheaders = [
+        (
+            "User-Agent",
+            (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
-            )
-        },
-        method="GET",
-    )
+            ),
+        ),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Cache-Control", "no-cache"),
+        ("Pragma", "no-cache"),
+    ]
+    return opener
+
+
+def is_cert_verify_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    if "certificate verify failed" in text:
+        return True
+    reason = getattr(exc, "reason", None)
+    return isinstance(reason, ssl.SSLCertVerificationError) or "certificate verify failed" in str(reason).lower()
+
+
+def fetch_html(
+    opener: urllib.request.OpenerDirector,
+    fallback_opener: urllib.request.OpenerDirector | None,
+    url: str,
+    timeout_seconds: int,
+    retries: int,
+    retry_backoff_seconds: float,
+    retry_jitter_seconds: float,
+    stats: dict[str, int] | None = None,
+) -> str:
+    req = urllib.request.Request(url, method="GET")
     attempts = max(1, retries + 1)
     for attempt in range(1, attempts + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_context) as resp:
+            with opener.open(req, timeout=timeout_seconds) as resp:
                 return resp.read().decode("utf-8", errors="ignore")
+        except urllib.error.URLError as exc:
+            if fallback_opener is not None and is_cert_verify_error(exc):
+                if stats is not None:
+                    stats["tls_verify_errors"] = int(stats.get("tls_verify_errors", 0)) + 1
+                    stats["tls_fallback_used"] = int(stats.get("tls_fallback_used", 0)) + 1
+                with fallback_opener.open(req, timeout=timeout_seconds) as resp:
+                    return resp.read().decode("utf-8", errors="ignore")
+            if attempt >= attempts:
+                raise
+            sleep_s = (retry_backoff_seconds * attempt) + (random.random() * max(0.0, retry_jitter_seconds))
+            if sleep_s > 0:
+                time.sleep(sleep_s)
         except (
             TimeoutError,
-            urllib.error.URLError,
             http.client.IncompleteRead,
             ConnectionResetError,
         ):
@@ -351,6 +155,10 @@ def fetch_html(
             if sleep_s > 0:
                 time.sleep(sleep_s)
     raise RuntimeError("unreachable fetch_html retry loop")
+
+
+def page_looks_like_challenge(page_html: str) -> bool:
+    return looks_like_challenge(page_html)
 
 
 def parse_items_from_html(page_html: str) -> list[dict[str, str]]:
@@ -363,7 +171,7 @@ def parse_items_from_html(page_html: str) -> list[dict[str, str]]:
         blocks.append(page_html[start:end])
 
     rows: list[dict[str, str]] = []
-    for block in blocks:
+    for position, block in enumerate(blocks, start=1):
         link = extract_first(r'class="(?:s-item__link|s-card__link)[^"]*"\s+href=([^\s>]+)', block)
         if not link:
             link = extract_first(r'class="(?:s-item__link|s-card__link)[^"]*"\s+href="([^"]+)"', block)
@@ -385,40 +193,23 @@ def parse_items_from_html(page_html: str) -> list[dict[str, str]]:
             block,
         )
         sold_caption_html = extract_first(r'(?:s-item__caption--signal|aria-label="Sold Item")[^>]*>([\s\S]*?)</span>', block)
-
         sold_caption = clean_text(sold_caption_html)
         sold_date = extract_first(r"Sold\s+([A-Za-z]{3}\s+\d{1,2},\s+\d{4})", sold_caption)
 
-        parallel_name, parallel_class, serial_no, serial_denom = detect_parallel(title)
         rows.append(
             {
+                "position_on_page": str(position),
                 "title": title,
                 "url": canonical_item_url(html.unescape(link)),
                 "listing_id": listing_id_from_url(link),
                 "price": parse_money(clean_text(price_html)),
                 "shipping": parse_money(clean_text(shipping_html)),
                 "sold_date": sold_date,
-                "listing_format": listing_format(clean_text(block)),
+                "listing_type": listing_format(clean_text(block)),
                 "bid_count": parse_bid_count(clean_text(block)),
-                "parallel": parallel_name,
-                "parallel_class": parallel_class,
-                "serial_no": serial_no,
-                "serial_denom": serial_denom,
             }
         )
     return rows
-
-
-def load_cards(path: Path) -> list[dict[str, str]]:
-    with path.open("r", encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
-
-
-def read_csv_rows(path: Path) -> list[dict[str, str]]:
-    if not path.exists():
-        return []
-    with path.open("r", encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
 
 
 def parse_sold_date(value: str) -> Optional[date]:
@@ -433,13 +224,57 @@ def parse_sold_date(value: str) -> Optional[date]:
     return None
 
 
-def scan_existing_output(path: Path, need_seen: bool) -> tuple[int, set[tuple[str, str, str, str, str]], Optional[date]]:
+def page_numbers(max_pages: int):
+    page = 1
+    while max_pages <= 0 or page <= max_pages:
+        yield page
+        page += 1
+
+
+def load_queries(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8", newline="") as f:
+        rows = [row for row in csv.DictReader(f) if (row.get("enabled") or "1").strip() != "0"]
+    return rows
+
+
+def read_csv_rows(path: Path) -> list[dict[str, str]]:
     if not path.exists():
-        return 0, set(), None
+        return []
+    with path.open("r", encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def dedupe_key(row: dict[str, str]) -> tuple[str, str, str, str, str]:
+    listing_id = (row.get("listing_id") or "").strip()
+    if listing_id:
+        return (
+            (row.get("query_id") or "").strip(),
+            (row.get("page") or "").strip(),
+            "listing_id",
+            listing_id,
+            "",
+        )
+    return (
+        (row.get("query_id") or "").strip(),
+        (row.get("page") or "").strip(),
+        "fallback",
+        (row.get("title") or "").strip().lower(),
+        (row.get("price") or "").strip(),
+    )
+
+
+def scan_existing_output(
+    path: Path,
+    need_seen: bool,
+    need_query_cutoffs: bool,
+) -> tuple[int, set[tuple[str, str, str, str, str]], Optional[date], dict[str, date]]:
+    if not path.exists():
+        return 0, set(), None, {}
 
     count = 0
     seen: set[tuple[str, str, str, str, str]] = set()
     latest: Optional[date] = None
+    query_cutoffs: dict[str, date] = {}
     with path.open("r", encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
             count += 1
@@ -448,7 +283,11 @@ def scan_existing_output(path: Path, need_seen: bool) -> tuple[int, set[tuple[st
             sold = parse_sold_date(row.get("sold_date", ""))
             if sold and (latest is None or sold > latest):
                 latest = sold
-    return count, seen, latest
+            if need_query_cutoffs and sold:
+                query_id = (row.get("query_id") or "").strip()
+                if query_id and (query_id not in query_cutoffs or sold > query_cutoffs[query_id]):
+                    query_cutoffs[query_id] = sold
+    return count, seen, latest, query_cutoffs
 
 
 def append_csv_rows(path: Path, fieldnames: list[str], rows: list[dict[str, str]]) -> None:
@@ -469,432 +308,327 @@ def overwrite_csv_rows(path: Path, fieldnames: list[str], rows: list[dict[str, s
         writer.writerows(rows)
 
 
-def dedupe_key(row: dict[str, str]) -> tuple[str, str, str, str, str]:
-    listing_id = (row.get("listing_id") or "").strip()
-    if listing_id:
-        return ("listing_id", listing_id, "", "", "")
-    return (
-        "fallback",
-        (row.get("card_key") or "").strip().lower(),
-        (row.get("title") or "").strip().lower(),
-        (row.get("sold_date") or "").strip(),
-        (row.get("price") or "").strip(),
-    )
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Scrape sold eBay listings from search pages")
-    parser.add_argument("--cards", required=True, help="cards.csv")
-    parser.add_argument("--output", required=True, help="Output comps CSV")
-    parser.add_argument(
-        "--run-log",
-        default="data/processed/scrape_run_log.csv",
-        help="CSV log file for run-level metadata and quality flags.",
-    )
-    parser.add_argument(
-        "--append-existing",
-        action="store_true",
-        help="Append only unseen rows into existing output file (dedupe by listing_id/fallback key).",
-    )
-    parser.add_argument("--limit-cards", type=int, default=100)
-    parser.add_argument("--max-pages", type=int, default=1)
-    parser.add_argument(
-        "--stop-on-empty-pages",
-        type=int,
-        default=2,
-        help="Stop paging a query after this many consecutive empty parsed pages. Use 0 to disable.",
-    )
-    parser.add_argument(
-        "--stop-on-no-kept-pages",
-        type=int,
-        default=3,
-        help=(
-            "Stop paging a query after this many consecutive pages that produce 0 kept rows "
-            "after filters/matching. Use 0 to disable."
-        ),
-    )
-    parser.add_argument("--delay-seconds", type=float, default=1.0)
+    parser = argparse.ArgumentParser(description="Scrape raw sold eBay listing rows from pre-generated queries")
+    parser.add_argument("--queries", required=True, help="queries.csv from generate_queries.py")
+    parser.add_argument("--output", required=True, help="Output raw listings CSV")
+    parser.add_argument("--run-log", default="data/processed/scrape_run_log.csv", help="Run log CSV")
+    parser.add_argument("--append-existing", action="store_true", help="Append unseen raw rows only")
+    parser.add_argument("--limit-queries", type=int, default=0, help="Optional cap on number of queries to run")
+    parser.add_argument("--max-pages", type=int, default=3, help="Pages per query; 0 means no page cap")
+    parser.add_argument("--stop-on-empty-pages", type=int, default=2, help="Stop query after N empty pages")
+    parser.add_argument("--delay-seconds", type=float, default=1.0, help="Base delay between page requests")
     parser.add_argument(
         "--request-jitter-seconds",
         type=float,
         default=0.35,
-        help="Randomized extra sleep [0, jitter] after each page fetch.",
+        help="Randomized extra sleep [0, jitter] after each page fetch",
     )
-    parser.add_argument("--request-timeout-seconds", type=int, default=30, help="HTTP timeout per page request.")
-    parser.add_argument("--request-retries", type=int, default=2, help="Retries per page request on transient network errors.")
+    parser.add_argument("--request-timeout-seconds", type=int, default=30, help="HTTP timeout per page request")
+    parser.add_argument("--request-retries", type=int, default=2, help="Retries per page request on transient errors")
     parser.add_argument(
         "--request-retry-backoff-seconds",
         type=float,
         default=1.0,
-        help="Linear retry backoff base (attempt multiplier).",
+        help="Linear retry backoff base",
     )
     parser.add_argument(
         "--request-retry-jitter-seconds",
         type=float,
         default=0.4,
-        help="Random retry jitter range [0, jitter].",
+        help="Random retry jitter range [0, jitter]",
     )
-    parser.add_argument(
-        "--workers",
-        type=int,
-        default=1,
-        help="Concurrent card workers. Keep small (e.g. 2-5) to reduce blocking risk.",
-    )
-    parser.add_argument(
-        "--checkpoint-every-cards",
-        type=int,
-        default=0,
-        help="Write partial output every N cards. 0 disables checkpoints.",
-    )
-    parser.add_argument("--year-prefix", default="2025-26")
+    parser.add_argument("--page-retries", type=int, default=1, help="Retry a page after a content-based challenge")
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent query workers")
+    parser.add_argument("--checkpoint-every-queries", type=int, default=0, help="Write partial output every N queries")
     parser.add_argument(
         "--listing-mode",
         choices=["both", "auction_only", "fixed_only"],
         default="both",
-        help="Which sold listing types to retain",
+        help="Scope the search request to sold listing types",
     )
-    parser.add_argument("--exclude-graded", action="store_true", default=True)
-    parser.add_argument("--exclude-lots", action="store_true", default=True)
-    parser.add_argument(
-        "--include-graded",
-        action="store_true",
-        help="Include graded listings (PSA/BGS/SGC/CGC/HGA). Overrides --exclude-graded.",
-    )
-    parser.add_argument(
-        "--include-lots",
-        action="store_true",
-        help="Include lot/break/multi-card style listings. Overrides --exclude-lots.",
-    )
-    parser.add_argument(
-        "--exclude-phrases",
-        default=",".join(DEFAULT_EXCLUDE_PHRASES),
-        help="Comma-separated title phrases to exclude",
-    )
-    parser.add_argument(
-        "--no-require-player-in-title",
-        action="store_true",
-        help="Allow titles that do not contain the player name",
-    )
-    parser.add_argument(
-        "--require-cardno-in-title",
-        action="store_true",
-        help="Require card number text in title (stricter, may drop valid comps)",
-    )
-    parser.add_argument(
-        "--raw-query",
-        default="",
-        help="Run a single manual query (e.g. 'topps chrome') and ignore --cards.",
-    )
-    parser.add_argument(
-        "--fallback-without-card-no",
-        action="store_true",
-        default=True,
-        help="If strict query returns 0 rows, retry without card number.",
-    )
-    parser.add_argument(
-        "--fallback-without-year",
-        action="store_true",
-        default=True,
-        help="If still 0 rows, retry without year prefix.",
-    )
-    parser.add_argument(
-        "--debug-html-dir",
-        default="",
-        help="Directory to write first-page HTML per card for parser debugging.",
-    )
-    parser.add_argument(
-        "--ca-bundle",
-        default="",
-        help="Path to custom CA bundle PEM file (preferred when behind corporate proxy).",
-    )
+    parser.add_argument("--ca-bundle", default="", help="Path to custom CA bundle PEM file")
     parser.add_argument(
         "--insecure-skip-tls-verify",
         action="store_true",
-        help="Disable TLS certificate verification (temporary fallback only).",
+        help="Disable TLS certificate verification (temporary fallback only)",
     )
     parser.add_argument(
         "--since-last-sold-date",
         action="store_true",
-        help="Only keep listings sold after the latest sold_date in --output.",
+        help="Only keep listings newer than the latest sold_date already in --output",
     )
-    parser.add_argument(
-        "--since-date",
-        default="",
-        help="Optional explicit cutoff date YYYY-MM-DD; only listings newer than this are kept.",
-    )
+    parser.add_argument("--since-date", default="", help="Only keep listings newer than YYYY-MM-DD")
+    parser.add_argument("--status-json", default="", help="Optional machine-readable run status JSON")
+    parser.add_argument("--stop-file", default="", help="Optional file path whose presence requests a graceful stop")
     parser.add_argument(
         "--stop-on-older-pages",
         type=int,
         default=1,
-        help="When cutoff is enabled, stop query after N consecutive pages where all parseable dates are older/equal.",
+        help="When cutoff is enabled, stop query after N older-only pages",
     )
     args = parser.parse_args()
-    if args.include_graded:
-        args.exclude_graded = False
-    if args.include_lots:
-        args.exclude_lots = False
 
-    cards = load_cards(Path(args.cards))[: args.limit_cards]
-    if args.raw_query.strip():
-        cards = [
-            {
-                "card_key": f"manual|{args.raw_query.strip().lower().replace(' ', '-')}",
-                "card_no": "",
-                "player": args.raw_query.strip(),
-                "set_name": "manual_query",
-            }
-        ]
-    out_rows: list[dict[str, str]] = []
-    scraped_at_utc = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_stats = {
-        "run_id": run_id,
-        "started_at_utc": scraped_at_utc,
-        "cards_attempted": 0,
-        "cards_with_rows": 0,
-        "zero_row_cards": 0,
-        "pages_fetched": 0,
-        "page_errors": 0,
-        "dns_errors": 0,
-        "challenge_like_pages": 0,
-        "parsed_items": 0,
-        "dropped_title_filters": 0,
-        "dropped_card_match": 0,
-        "dropped_listing_mode": 0,
-        "dropped_old_date": 0,
-        "rows_after_filter_before_dedupe": 0,
-        "rows_after_dedupe_this_run": 0,
-        "new_unique_appended": 0,
-        "existing_rows_before_append": 0,
-        "rows_written_total": 0,
-        "quality_flags": "",
-    }
+    queries = load_queries(Path(args.queries))
+    if args.limit_queries > 0:
+        queries = queries[: args.limit_queries]
 
-    auction_only = args.listing_mode == "auction_only"
-    fixed_only = args.listing_mode == "fixed_only"
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
     if args.insecure_skip_tls_verify:
         ssl_context = ssl._create_unverified_context()
     elif args.ca_bundle:
         ssl_context = ssl.create_default_context(cafile=args.ca_bundle)
     else:
         ssl_context = ssl.create_default_context()
-    exclude_phrases = [x.strip().lower() for x in args.exclude_phrases.split(",") if x.strip()]
-    output_path = Path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    opener = build_http_opener(ssl_context)
+    insecure_fallback_opener = None if args.insecure_skip_tls_verify else build_http_opener(ssl._create_unverified_context())
+
+    existing_before = 0
+    existing_seen: set[tuple[str, str, str, str, str]] = set()
+    query_cutoff_map: dict[str, date] = {}
+    if output_path.exists() and (args.append_existing or args.since_last_sold_date):
+        existing_before, existing_seen, _latest_existing_sold_date, query_cutoff_map = scan_existing_output(
+            output_path,
+            need_seen=args.append_existing,
+            need_query_cutoffs=args.since_last_sold_date,
+        )
+
+    cutoff_date: Optional[date] = None
+    cutoff_mode = ""
+    if args.since_date.strip():
+        cutoff_date = parse_sold_date(args.since_date.strip())
+        if cutoff_date is None:
+            raise SystemExit(f"invalid --since-date '{args.since_date}'; expected YYYY-MM-DD")
+        cutoff_mode = "manual_global"
+    elif args.since_last_sold_date:
+        cutoff_mode = "per_query"
+
+    if cutoff_date:
+        print(f"cutoff_sold_date={cutoff_date.isoformat()} (keeping newer listings only)")
+    elif cutoff_mode == "per_query":
+        print("cutoff_mode=per_query (keeping newer listings only per query_id when existing rows are found)")
+
     fieldnames = [
         "source",
+        "query_id",
+        "query_text",
+        "query_variant",
         "card_key",
         "card_no",
         "player",
         "set_name",
+        "page",
+        "position_on_page",
         "title",
         "listing_id",
         "sold_date",
         "price",
         "shipping",
         "listing_type",
-        "is_auction",
         "bid_count",
-        "parallel",
-        "parallel_class",
-        "serial_no",
-        "serial_denom",
         "scraped_at_utc",
         "url",
     ]
+    scraped_at_utc = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_stats: dict[str, int | str] = {
+        "run_id": run_id,
+        "started_at_utc": scraped_at_utc,
+        "queries_attempted": len(queries),
+        "queries_with_rows": 0,
+        "zero_row_queries": 0,
+        "pages_fetched": 0,
+        "page_errors": 0,
+        "dns_errors": 0,
+        "challenge_like_pages": 0,
+        "parsed_items": 0,
+        "dropped_old_date": 0,
+        "tls_fallback_used": 0,
+        "tls_verify_errors": 0,
+        "rows_after_dedupe_this_run": 0,
+        "existing_rows_before_append": 0,
+        "new_unique_appended": 0,
+        "rows_written_total": 0,
+        "quality_flags": "",
+        "tls_fallback_used": 0,
+        "tls_verify_errors": 0,
+        "cutoff_mode": cutoff_mode,
+        "per_query_cutoffs_active": 1 if cutoff_mode == "per_query" else 0,
+    }
+    status_path = args.status_json.strip()
+    stop_file = args.stop_file.strip()
 
-    existing_before = 0
-    existing_seen: set[tuple[str, str, str, str, str]] = set()
-    latest_existing_sold_date: Optional[date] = None
-    if output_path.exists() and (args.append_existing or args.since_last_sold_date):
-        existing_before, existing_seen, latest_existing_sold_date = scan_existing_output(
-            output_path,
-            need_seen=args.append_existing,
+    def emit_status(state: str, **fields: object) -> None:
+        if not status_path:
+            return
+        snapshot: dict[str, object] = dict(run_stats)
+        snapshot.update(fields)
+        snapshot.update(
+            {
+                "run_id": run_id,
+                "started_at_utc": scraped_at_utc,
+                "queries_attempted": len(queries),
+                "output": str(output_path),
+                "run_log": str(Path(args.run_log)),
+            }
         )
+        payload = build_status_payload("scrape_ebay_sold_http", state, **snapshot)
+        write_status_json(status_path, payload)
 
-    cutoff_date: Optional[date] = None
-    if args.since_date.strip():
-        parsed = parse_sold_date(args.since_date.strip())
-        if parsed is None:
-            raise SystemExit(f"invalid --since-date '{args.since_date}'; expected YYYY-MM-DD")
-        cutoff_date = parsed
-    elif args.since_last_sold_date:
-        cutoff_date = latest_existing_sold_date
-    if cutoff_date:
-        print(f"cutoff_sold_date={cutoff_date.isoformat()} (keeping newer listings only)")
+    emit_status("running", stage="initializing")
+    out_rows: list[dict[str, str]] = []
+    processed_queries = 0
+    flushed_new_rows = 0
+    seen_global = set(existing_seen)
 
-    workers = max(1, int(args.workers))
-    if workers > 1:
-        print(f"workers={workers}")
-
-    def scrape_one_card(i: int, card: dict[str, str]) -> tuple[int, dict[str, str], list[dict[str, str]], dict[str, int]]:
+    def scrape_one_query(i: int, query_row: dict[str, str]) -> tuple[int, dict[str, str], list[dict[str, str]], dict[str, int]]:
         local_stats = {
             "pages_fetched": 0,
             "page_errors": 0,
             "dns_errors": 0,
             "challenge_like_pages": 0,
             "parsed_items": 0,
-            "dropped_title_filters": 0,
-            "dropped_card_match": 0,
-            "dropped_listing_mode": 0,
             "dropped_old_date": 0,
-            "rows_after_filter_before_dedupe": 0,
+            "tls_fallback_used": 0,
+            "tls_verify_errors": 0,
         }
-        if args.raw_query.strip():
-            query_attempts = [args.raw_query.strip()]
-        else:
-            query_attempts = [build_query(card, args.year_prefix)]
-            if args.fallback_without_card_no:
-                query_attempts.append(build_query_without_card_no(card, args.year_prefix))
-            if args.fallback_without_year:
-                query_attempts.append(build_query_without_year(card))
+        query_text = (query_row.get("query_text") or "").strip()
+        query_id = (query_row.get("query_id") or "").strip()
+        query_cutoff_date = cutoff_date if cutoff_mode == "manual_global" else query_cutoff_map.get(query_id)
+        if cutoff_mode == "per_query" and query_cutoff_date:
+            print(f"[{i}/{len(queries)}] query_cutoff_sold_date={query_cutoff_date.isoformat()} query_id={query_id}")
+        raw_rows: list[dict[str, str]] = []
+        consecutive_empty_pages = 0
+        consecutive_older_pages = 0
 
-        card_rows: list[dict[str, str]] = []
-        for attempt_idx, query in enumerate(query_attempts, start=1):
-            attempt_rows: list[dict[str, str]] = []
-            consecutive_empty_pages = 0
-            consecutive_no_kept_pages = 0
-            consecutive_older_pages = 0
-            for page in range(1, args.max_pages + 1):
-                url = build_url(query=query, page=page, auction_only=auction_only, fixed_only=fixed_only)
+        for page in page_numbers(args.max_pages):
+            if stop_requested(stop_file):
+                local_stats["stop_requested"] = 1
+                break
+            url = build_url(query_text=query_text, page=page, listing_mode=args.listing_mode)
+            page_success = False
+            items: list[dict[str, str]] = []
+            for attempt in range(1, args.page_retries + 2):
                 try:
                     local_stats["pages_fetched"] += 1
                     page_html = fetch_html(
-                        url,
-                        ssl_context=ssl_context,
+                        opener=opener,
+                        fallback_opener=insecure_fallback_opener,
+                        url=url,
                         timeout_seconds=args.request_timeout_seconds,
                         retries=args.request_retries,
                         retry_backoff_seconds=args.request_retry_backoff_seconds,
                         retry_jitter_seconds=args.request_retry_jitter_seconds,
+                        stats=local_stats,
                     )
+                    if page_looks_like_challenge(page_html):
+                        local_stats["challenge_like_pages"] += 1
+                        print(f"[{i}/{len(queries)}] challenge-like page {query_row['query_id']} p{page} attempt {attempt}")
+                        if attempt <= args.page_retries:
+                            sleep_s = max(0.0, args.request_retry_backoff_seconds * attempt)
+                            if sleep_s > 0:
+                                time.sleep(sleep_s)
+                            continue
+                        consecutive_empty_pages += 1
+                        break
+
                     items = parse_items_from_html(page_html)
                     local_stats["parsed_items"] += len(items)
                     if len(items) == 0:
                         consecutive_empty_pages += 1
-                        low = page_html.lower()
-                        if any(x in low for x in ["captcha", "pardon the interruption", "verify", "challenge", "robot"]):
-                            local_stats["challenge_like_pages"] += 1
                     else:
                         consecutive_empty_pages = 0
-                    if args.debug_html_dir and page == 1:
-                        debug_dir = Path(args.debug_html_dir)
-                        debug_dir.mkdir(parents=True, exist_ok=True)
-                        debug_file = debug_dir / f"{card['card_key'].replace('|', '_')}_attempt{attempt_idx}.html"
-                        debug_file.write_text(page_html, encoding="utf-8")
+                    page_success = True
+                    break
                 except Exception as exc:  # noqa: BLE001
                     local_stats["page_errors"] += 1
+                    if is_cert_verify_error(exc):
+                        local_stats["tls_verify_errors"] += 1
+                        print(f"[{i}/{len(queries)}] tls verify failed for {query_row['query_id']} p{page}")
                     if any(
                         x in str(exc).lower()
                         for x in ["nodename nor servname", "name or service not known", "temporary failure in name resolution"]
                     ):
                         local_stats["dns_errors"] += 1
-                    print(f"[{i}/{len(cards)}] page error {card['card_key']} p{page}: {exc}")
+                    print(f"[{i}/{len(queries)}] page error {query_row['query_id']} p{page} attempt {attempt}: {exc}")
+                    if attempt <= args.page_retries:
+                        sleep_s = max(0.0, args.request_retry_backoff_seconds * attempt)
+                        if sleep_s > 0:
+                            time.sleep(sleep_s)
+                        continue
+                    break
+
+            page_dates = [parse_sold_date(item.get("sold_date", "")) for item in items]
+            page_dates = [d for d in page_dates if d is not None]
+            if query_cutoff_date and page_dates and all(d <= query_cutoff_date for d in page_dates):
+                consecutive_older_pages += 1
+            else:
+                consecutive_older_pages = 0
+
+            for item in items:
+                sold = parse_sold_date(item.get("sold_date", ""))
+                if query_cutoff_date and sold and sold <= query_cutoff_date:
+                    local_stats["dropped_old_date"] += 1
                     continue
+                raw_rows.append(
+                    {
+                        "source": "ebay_scrape_raw",
+                        "query_id": (query_row.get("query_id") or "").strip(),
+                        "query_text": query_text,
+                        "query_variant": (query_row.get("query_variant") or "").strip(),
+                        "card_key": (query_row.get("card_key") or "").strip(),
+                        "card_no": (query_row.get("card_no") or "").strip(),
+                        "player": (query_row.get("player") or "").strip(),
+                        "set_name": (query_row.get("set_name") or "").strip(),
+                        "page": str(page),
+                        "position_on_page": item["position_on_page"],
+                        "title": item["title"],
+                        "listing_id": item["listing_id"],
+                        "sold_date": item["sold_date"],
+                        "price": item["price"],
+                        "shipping": item["shipping"],
+                        "listing_type": item["listing_type"],
+                        "bid_count": item["bid_count"],
+                        "scraped_at_utc": scraped_at_utc,
+                        "url": item["url"],
+                    }
+                )
 
-                if cutoff_date:
-                    page_dates = [parse_sold_date(item.get("sold_date", "")) for item in items]
-                    page_dates = [d for d in page_dates if d is not None]
-                    if page_dates and all(d <= cutoff_date for d in page_dates):
-                        consecutive_older_pages += 1
-                    else:
-                        consecutive_older_pages = 0
-
-                kept_this_page = 0
-                for item in items:
-                    if should_skip_title(item["title"], args.exclude_graded, args.exclude_lots, exclude_phrases):
-                        local_stats["dropped_title_filters"] += 1
-                        continue
-                    if not title_matches_card(
-                        card=card,
-                        title=item["title"],
-                        require_player=(not args.no_require_player_in_title),
-                        require_cardno=args.require_cardno_in_title,
-                    ):
-                        local_stats["dropped_card_match"] += 1
-                        continue
-                    if args.listing_mode == "fixed_only" and item["listing_format"] == "auction":
-                        local_stats["dropped_listing_mode"] += 1
-                        continue
-                    if args.listing_mode == "auction_only" and item["listing_format"] == "fixed_price":
-                        local_stats["dropped_listing_mode"] += 1
-                        continue
-                    if cutoff_date:
-                        sold = parse_sold_date(item.get("sold_date", ""))
-                        if sold and sold <= cutoff_date:
-                            local_stats["dropped_old_date"] += 1
-                            continue
-                    attempt_rows.append(
-                        {
-                            "source": "ebay_scrape",
-                            "card_key": card["card_key"],
-                            "card_no": card["card_no"],
-                            "player": card["player"],
-                            "set_name": card["set_name"],
-                            "title": item["title"],
-                            "listing_id": item["listing_id"],
-                            "sold_date": item["sold_date"],
-                            "price": item["price"],
-                            "shipping": item["shipping"],
-                            "listing_type": item["listing_format"],
-                            "is_auction": "1" if item["listing_format"] == "auction" else "0",
-                            "bid_count": item["bid_count"] if item["listing_format"] == "auction" else "",
-                            "parallel": item["parallel"],
-                            "parallel_class": item["parallel_class"],
-                            "serial_no": item["serial_no"],
-                            "serial_denom": item["serial_denom"],
-                            "scraped_at_utc": scraped_at_utc,
-                            "url": item["url"],
-                        }
-                    )
-                    kept_this_page += 1
-
-                if kept_this_page == 0:
-                    consecutive_no_kept_pages += 1
-                else:
-                    consecutive_no_kept_pages = 0
-
-                if args.stop_on_empty_pages > 0 and consecutive_empty_pages >= args.stop_on_empty_pages:
-                    break
-                if args.stop_on_no_kept_pages > 0 and consecutive_no_kept_pages >= args.stop_on_no_kept_pages:
-                    break
-                if cutoff_date and args.stop_on_older_pages > 0 and consecutive_older_pages >= args.stop_on_older_pages:
-                    break
-
-                sleep_s = max(0.0, args.delay_seconds) + random.random() * max(0.0, args.request_jitter_seconds)
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
-
-            if attempt_rows:
-                card_rows = attempt_rows
+            if stop_requested(stop_file):
+                local_stats["stop_requested"] = 1
+                break
+            if args.stop_on_empty_pages > 0 and consecutive_empty_pages >= args.stop_on_empty_pages:
+                break
+            if query_cutoff_date and args.stop_on_older_pages > 0 and consecutive_older_pages >= args.stop_on_older_pages:
                 break
 
-        local_stats["rows_after_filter_before_dedupe"] = len(card_rows)
-        seen = set()
-        deduped = []
-        for row in card_rows:
-            key = (row["listing_id"], row["title"], row["price"])
-            if key in seen:
+            sleep_s = max(0.0, args.delay_seconds) + random.random() * max(0.0, args.request_jitter_seconds)
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+
+        seen_local = set()
+        deduped: list[dict[str, str]] = []
+        for row in raw_rows:
+            key = dedupe_key(row)
+            if key in seen_local:
                 continue
-            seen.add(key)
+            seen_local.add(key)
             deduped.append(row)
-        return i, card, deduped, local_stats
+        return i, query_row, deduped, local_stats
 
-    interrupted = False
-    processed_cards = 0
-    flushed_new_rows = 0
-    seen_global = set(existing_seen)
+    def process_query_result(i: int, query_row: dict[str, str], deduped: list[dict[str, str]], local_stats: dict[str, int]) -> None:
+        nonlocal processed_queries, flushed_new_rows, out_rows
+        processed_queries += 1
+        for key, value in local_stats.items():
+            run_stats[key] = int(run_stats.get(key, 0)) + value
 
-    def process_card_result(i: int, card: dict[str, str], deduped: list[dict[str, str]], local_stats: dict[str, int]) -> None:
-        nonlocal processed_cards, flushed_new_rows, out_rows
-        processed_cards += 1
-        for k, v in local_stats.items():
-            run_stats[k] += v
-
-        run_stats["rows_after_dedupe_this_run"] += len(deduped)
-        if len(deduped) > 0:
-            run_stats["cards_with_rows"] += 1
+        run_stats["rows_after_dedupe_this_run"] = int(run_stats["rows_after_dedupe_this_run"]) + len(deduped)
+        if deduped:
+            run_stats["queries_with_rows"] = int(run_stats["queries_with_rows"]) + 1
         else:
-            run_stats["zero_row_cards"] += 1
+            run_stats["zero_row_queries"] = int(run_stats["zero_row_queries"]) + 1
 
         if args.append_existing:
             for row in deduped:
@@ -906,8 +640,22 @@ def main() -> None:
         else:
             out_rows.extend(deduped)
 
-        print(f"[{i}/{len(cards)}] {card['card_key']} -> {len(deduped)} sold rows")
-        if args.checkpoint_every_cards > 0 and processed_cards % args.checkpoint_every_cards == 0:
+        emit_status(
+            "running",
+            current_query_index=i,
+            current_query_id=(query_row.get("query_id") or "").strip(),
+            pages_fetched=int(run_stats["pages_fetched"]),
+            page_errors=int(run_stats["page_errors"]),
+            challenge_like_pages=int(run_stats["challenge_like_pages"]),
+            parsed_items=int(run_stats["parsed_items"]),
+            rows_after_dedupe_this_run=int(run_stats["rows_after_dedupe_this_run"]),
+            queries_with_rows=int(run_stats["queries_with_rows"]),
+            zero_row_queries=int(run_stats["zero_row_queries"]),
+            cutoff_mode=cutoff_mode,
+            per_query_cutoffs_active=int(run_stats["per_query_cutoffs_active"]),
+        )
+        print(f"[{i}/{len(queries)}] {query_row['query_id']} -> {len(deduped)} raw rows")
+        if args.checkpoint_every_queries > 0 and processed_queries % args.checkpoint_every_queries == 0:
             if args.append_existing and out_rows:
                 append_csv_rows(output_path, fieldnames, out_rows)
                 flushed_new_rows += len(out_rows)
@@ -916,23 +664,34 @@ def main() -> None:
             elif not args.append_existing:
                 overwrite_csv_rows(output_path, fieldnames, out_rows)
                 print(f"checkpoint wrote {len(out_rows)} rows -> {output_path}")
+            emit_status(
+                "checkpointing",
+                checkpoint_every_queries=args.checkpoint_every_queries,
+                checkpointed_rows=len(out_rows),
+                new_unique_appended=flushed_new_rows,
+            )
+        if int(local_stats.get("stop_requested", 0)) == 1:
+            raise KeyboardInterrupt
 
+    interrupted = False
     try:
-        run_stats["cards_attempted"] = len(cards)
-        card_args = list(enumerate(cards, start=1))
-        if workers == 1:
-            for i, card in card_args:
-                res = scrape_one_card(i, card)
-                process_card_result(*res)
+        card_args = list(enumerate(queries, start=1))
+        if args.workers <= 1:
+            for i, query_row in card_args:
+                process_query_result(*scrape_one_query(i, query_row))
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scrape") as ex:
-                futures = [ex.submit(scrape_one_card, i, card) for i, card in card_args]
-                for fut in concurrent.futures.as_completed(futures):
-                    res = fut.result()
-                    process_card_result(*res)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers), thread_name_prefix="scrape") as ex:
+                futures = [ex.submit(scrape_one_query, i, query_row) for i, query_row in card_args]
+                for future in concurrent.futures.as_completed(futures):
+                    process_query_result(*future.result())
     except KeyboardInterrupt:
         interrupted = True
         print("keyboard interrupt received; writing partial results")
+        emit_status(
+            "interrupted",
+            message="keyboard interrupt received; writing partial results",
+            rows_after_dedupe_this_run=int(run_stats["rows_after_dedupe_this_run"]),
+        )
 
     if args.append_existing:
         append_csv_rows(output_path, fieldnames, out_rows)
@@ -940,70 +699,75 @@ def main() -> None:
         run_stats["existing_rows_before_append"] = existing_before
         run_stats["new_unique_appended"] = appended_total
         run_stats["rows_written_total"] = existing_before + appended_total
-        print(
-            f"append-existing: existing={existing_before}, new_unique={appended_total}, "
-            f"total={run_stats['rows_written_total']}"
-        )
     else:
         overwrite_csv_rows(output_path, fieldnames, out_rows)
         run_stats["existing_rows_before_append"] = 0
         run_stats["new_unique_appended"] = len(out_rows)
         run_stats["rows_written_total"] = len(out_rows)
-    run_stats["finished_at_utc"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
     quality_flags: list[str] = []
-    if run_stats["cards_attempted"] > 0:
-        zero_rate = run_stats["zero_row_cards"] / run_stats["cards_attempted"]
+    if int(run_stats["queries_attempted"]) > 0:
+        zero_rate = int(run_stats["zero_row_queries"]) / int(run_stats["queries_attempted"])
         if zero_rate >= 0.8:
             quality_flags.append(f"HIGH_ZERO_RATE:{zero_rate:.2f}")
-    if run_stats["dns_errors"] > 0:
+    if int(run_stats["dns_errors"]) > 0:
         quality_flags.append("DNS_ERRORS")
-    if run_stats["challenge_like_pages"] > 0:
+    if int(run_stats["challenge_like_pages"]) > 0:
         quality_flags.append("CHALLENGE_PAGES")
 
     prev_logs = read_csv_rows(Path(args.run_log))
     if prev_logs:
         prev = prev_logs[-1]
-        prev_rows = 0
         try:
             prev_rows = int(prev.get("rows_after_dedupe_this_run", "0"))
         except ValueError:
             prev_rows = 0
-        if prev_rows >= 100 and run_stats["rows_after_dedupe_this_run"] < int(prev_rows * 0.3):
+        if prev_rows >= 100 and int(run_stats["rows_after_dedupe_this_run"]) < int(prev_rows * 0.3):
             quality_flags.append("ABRUPT_ROW_DROP")
 
     run_stats["quality_flags"] = "|".join(quality_flags)
+    run_stats["finished_at_utc"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
     run_log_path = Path(args.run_log)
     run_log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fields = [
         "run_id",
         "started_at_utc",
         "finished_at_utc",
-        "cards_attempted",
-        "cards_with_rows",
-        "zero_row_cards",
+        "queries_attempted",
+        "queries_with_rows",
+        "zero_row_queries",
         "pages_fetched",
         "page_errors",
         "dns_errors",
         "challenge_like_pages",
+        "tls_fallback_used",
+        "tls_verify_errors",
         "parsed_items",
-        "dropped_title_filters",
-        "dropped_card_match",
-        "dropped_listing_mode",
         "dropped_old_date",
-        "rows_after_filter_before_dedupe",
         "rows_after_dedupe_this_run",
         "existing_rows_before_append",
         "new_unique_appended",
         "rows_written_total",
         "quality_flags",
+        "cutoff_mode",
+        "per_query_cutoffs_active",
     ]
     write_header = not run_log_path.exists() or os.path.getsize(run_log_path) == 0
     with run_log_path.open("a", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=log_fields)
+        writer = csv.DictWriter(f, fieldnames=log_fields)
         if write_header:
-            w.writeheader()
-        w.writerow({k: run_stats.get(k, "") for k in log_fields})
+            writer.writeheader()
+        writer.writerow({key: run_stats.get(key, "") for key in log_fields})
+
+    emit_status(
+        "completed" if not interrupted else "interrupted",
+        finished_at_utc=run_stats["finished_at_utc"],
+        existing_rows_before_append=run_stats["existing_rows_before_append"],
+        new_unique_appended=run_stats["new_unique_appended"],
+        rows_written_total=run_stats["rows_written_total"],
+        quality_flags=run_stats["quality_flags"],
+    )
 
     print(f"wrote {run_stats['rows_written_total']} rows -> {output_path}")
     if interrupted:
