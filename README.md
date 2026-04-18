@@ -1,21 +1,21 @@
 # Chrome Analysis
 
-This workspace is now organized around a three-stage scrape pipeline:
+This workspace is now organized around a SQLite-backed scrape pipeline:
 
 1. Extract cards from the checklist workbook
-2. Pre-generate reusable search queries
+2. Sync them into the catalog and generate reusable queries
 3. Scrape broad raw listing rows, then process them offline
 
-It also now has a lightweight catalog/state layer so you can keep adding new checklist spreadsheets without needing Postgres yet.
+The routine state now lives in `data/app.db`, so CSVs are optional exports rather than the primary store.
 
 ## Scripts
 
-- `scripts/extract_checklist.py`: create `cards.csv` from the Topps checklist workbook
-- `scripts/generate_queries.py`: create `queries.csv` from `cards.csv`
-- `scripts/sync_catalog.py`: merge checklist-derived cards into a master `catalog.csv`
-- `scripts/build_scrape_state.py`: derive `scrape_state.csv` from raw scrape output
-- `scripts/scrape_ebay_sold.py`: scrape raw sold-listing rows from `queries.csv`
-- `scripts/process_raw_listings.py`: filter, classify, and dedupe raw rows into cleaner comps
+- `scripts/extract_checklist.py`: create checklist-derived `cards.csv` from the workbook
+- `scripts/sync_catalog.py`: merge checklist-derived cards into the SQLite catalog and optionally export `catalog.csv`
+- `scripts/generate_queries.py`: populate the SQLite `queries` table and optionally export `queries.csv`
+- `scripts/scrape_ebay_sold.py`: scrape raw sold-listing rows into SQLite `raw_listings` and optionally export `ebay_raw_listings.csv`
+- `scripts/process_raw_listings.py`: filter, classify, and dedupe raw rows into SQLite `processed_listings` / `rejected_listings` and optional CSV exports
+- `scripts/build_scrape_state.py`: rebuild or refresh SQLite `scrape_state` from stored raw rows and optionally export `scrape_state.csv`
 
 ## Dashboard
 
@@ -38,19 +38,12 @@ python3 scripts/extract_checklist.py \
   --output data/processed/cards.csv
 ```
 
-Generate query manifest:
-
-```bash
-python3 scripts/generate_queries.py \
-  --cards data/processed/cards.csv \
-  --output data/processed/queries.csv
-```
-
-Or, if you want the scalable path for multiple sets, sync into the master catalog and generate queries from that:
+Sync into the master catalog:
 
 ```bash
 python3 scripts/sync_catalog.py \
   --cards data/processed/cards.csv \
+  --db data/app.db \
   --catalog data/processed/catalog.csv \
   --category sports \
   --sport-or-game nba \
@@ -59,9 +52,18 @@ python3 scripts/sync_catalog.py \
   --set-text "topps chrome"
 ```
 
+Generate query manifest into SQLite:
+
 ```bash
 python3 scripts/generate_queries.py \
-  --catalog data/processed/catalog.csv \
+  --db data/app.db
+```
+
+Optional query CSV export:
+
+```bash
+python3 scripts/generate_queries.py \
+  --db data/app.db \
   --output data/processed/queries.csv
 ```
 
@@ -69,9 +71,9 @@ Scrape broad raw listing rows:
 
 ```bash
 python3 scripts/scrape_ebay_sold.py \
-  --queries data/processed/queries.csv \
-  --output data/raw/ebay_raw_listings.csv \
+  --db data/app.db \
   --append-existing \
+  --since-last-sold-date \
   --max-pages 10 \
   --delay-seconds 1.0 \
   --listing-mode both
@@ -81,22 +83,22 @@ Process raw rows into cleaner comps:
 
 ```bash
 python3 scripts/process_raw_listings.py \
-  --input data/raw/ebay_raw_listings.csv \
+  --db data/app.db \
   --output data/processed/ebay_cleaned_comps.csv \
   --rejects-output data/processed/ebay_rejected_rows.csv
 ```
 
-Build scrape state from accumulated raw output:
+Refresh scrape state from SQLite raw rows:
 
 ```bash
 python3 scripts/build_scrape_state.py \
-  --raw data/raw/ebay_raw_listings.csv \
-  --catalog data/processed/catalog.csv \
+  --db data/app.db \
   --state data/processed/scrape_state.csv
 ```
 
 ## Files
 
+- `data/app.db`: SQLite source of truth for catalog, queries, scrape_state, raw_listings, processed_listings, rejected_listings, and scrape_runs
 - `data/processed/cards.csv`: checklist-derived cards
 - `data/processed/catalog.csv`: master tracked-item catalog across sets/categories
 - `data/processed/queries.csv`: pre-generated search manifest
@@ -109,10 +111,10 @@ python3 scripts/build_scrape_state.py \
 ## Notes
 
 - The raw scrape stage now stores candidate listings with minimal judgment. Filtering happens later.
-- You do not need Postgres yet. `catalog.csv` and `scrape_state.csv` are the current lightweight scaling layer.
+- You do not need Postgres yet. `data/app.db` is the current lightweight scaling layer for the routine pipeline.
 - Query variants are generated up front, so changing filter logic does not require regenerating searches.
-- New checklist spreadsheets can be extracted into `cards.csv`, synced into `catalog.csv`, and then included in future query generations.
+- New checklist spreadsheets can be extracted into `cards.csv`, synced into `data/app.db`, and then included in future query generations.
 - A full run across all 1,254 cards with 3 query variants produces 3,762 queries, so `--max-pages 10` is a large network job. Use small slices first.
 - `--max-pages 0` means no page cap, similar to `--limit-queries 0`.
-- `scrape_ebay_sold.py` supports `--since-date` and `--since-last-sold-date` for incremental collection.
+- `scrape_ebay_sold.py` supports `--since-date` and per-card `--since-last-sold-date` for incremental collection.
 - `process_raw_listings.py` carries the title filtering, player/card-number matching, parallel detection, and final dedupe logic.

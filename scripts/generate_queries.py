@@ -6,6 +6,8 @@ import csv
 import re
 from pathlib import Path
 
+from catalog_tools import QUERY_FIELDS, connect_db, ensure_schema, fetch_catalog_rows, replace_query_rows
+
 DEFAULT_EXCLUDE_TERMS = [
     "lot",
     "chaser",
@@ -34,11 +36,6 @@ def slugify(value: str) -> str:
 def load_cards(path: Path) -> list[dict[str, str]]:
     with path.open("r", encoding="utf-8", newline="") as f:
         return list(csv.DictReader(f))
-
-
-def load_catalog(path: Path) -> list[dict[str, str]]:
-    with path.open("r", encoding="utf-8", newline="") as f:
-        return [row for row in csv.DictReader(f) if (row.get("enabled") or "1").strip() != "0"]
 
 
 def build_query(card: dict[str, str], year_text: str, set_text: str, exclude_terms: list[str]) -> str:
@@ -94,20 +91,8 @@ def build_rows_from_catalog(catalog_rows: list[dict[str, str]]) -> list[dict[str
 
 def write_csv(path: Path, rows: list[dict[str, str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fields = [
-        "query_id",
-        "card_key",
-        "card_no",
-        "player",
-        "set_name",
-        "sheet_name",
-        "query_text",
-        "query_variant",
-        "query_slug",
-        "enabled",
-    ]
     with path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
+        writer = csv.DictWriter(f, fieldnames=QUERY_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
 
@@ -116,7 +101,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate reusable scrape queries from cards.csv")
     parser.add_argument("--cards", default="", help="Input cards CSV")
     parser.add_argument("--catalog", default="", help="Input catalog CSV")
-    parser.add_argument("--output", required=True, help="Output queries CSV")
+    parser.add_argument("--db", default="", help="SQLite database path for catalog/state")
+    parser.add_argument("--output", default="", help="Optional queries CSV export")
     parser.add_argument("--year-text", default="2025", help="Leading year text to include in queries")
     parser.add_argument("--set-text", default="topps chrome", help="Set text to include in queries")
     parser.add_argument(
@@ -127,15 +113,33 @@ def main() -> None:
     args = parser.parse_args()
 
     exclude_terms = [term.strip() for term in args.exclude_terms.split(",") if term.strip()]
-    if args.catalog.strip():
-        rows = build_rows_from_catalog(load_catalog(Path(args.catalog)))
+    conn = None
+    if args.db.strip():
+        conn = connect_db(Path(args.db))
+        ensure_schema(conn)
+        rows = build_rows_from_catalog(fetch_catalog_rows(conn, enabled_only=True))
+    elif args.catalog.strip():
+        import csv
+
+        with Path(args.catalog).open("r", encoding="utf-8", newline="") as f:
+            rows = build_rows_from_catalog([row for row in csv.DictReader(f) if (row.get("enabled") or "1").strip() != "0"])
     elif args.cards.strip():
         cards = load_cards(Path(args.cards))
         rows = build_rows(cards, year_text=args.year_text, set_text=args.set_text, exclude_terms=exclude_terms)
     else:
-        raise SystemExit("pass either --cards or --catalog")
-    write_csv(Path(args.output), rows)
-    print(f"wrote {len(rows)} queries -> {args.output}")
+        raise SystemExit("pass --db, --catalog, or --cards")
+    if conn is not None:
+        replace_query_rows(conn, rows)
+    if args.output.strip():
+        write_csv(Path(args.output), rows)
+    if args.db.strip() and args.output.strip():
+        print(f"wrote {len(rows)} queries -> {args.db} and {args.output}")
+    elif args.db.strip():
+        print(f"wrote {len(rows)} queries -> {args.db}")
+    elif args.output.strip():
+        print(f"wrote {len(rows)} queries -> {args.output}")
+    else:
+        raise SystemExit("pass either --db or --output")
 
 
 if __name__ == "__main__":

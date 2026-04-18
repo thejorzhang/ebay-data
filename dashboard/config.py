@@ -6,6 +6,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_CHECKLIST_PATH = ""
 DEFAULT_UPLOADS_DIR = str(REPO_ROOT / "data/uploads")
+DEFAULT_APP_DB_PATH = str(REPO_ROOT / "data/app.db")
 DEFAULT_CARDS_PATH = str(REPO_ROOT / "data/processed/cards.csv")
 DEFAULT_CATALOG_PATH = str(REPO_ROOT / "data/processed/catalog.csv")
 DEFAULT_QUERIES_PATH = str(REPO_ROOT / "data/processed/queries.csv")

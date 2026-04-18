@@ -17,6 +17,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 from dashboard.config import (
     DEFAULT_APPEND_EXISTING,
+    DEFAULT_APP_DB_PATH,
     DEFAULT_BROWSER_RUN_LOG_PATH,
     DEFAULT_CARDS_PATH,
     DEFAULT_CATALOG_PATH,
@@ -56,6 +57,7 @@ from dashboard.jobs import (
     build_generate_queries_from_catalog_command,
     build_process_command,
     build_scrape_command,
+    build_scrape_state_command,
     build_sync_catalog_command,
     cleanup_runtime_files,
     is_pid_running,
@@ -74,6 +76,7 @@ from dashboard.jobs import (
 def init_state() -> None:
     defaults = {
         "checklist_path": DEFAULT_CHECKLIST_PATH,
+        "app_db_path": DEFAULT_APP_DB_PATH,
         "cards_output_path": DEFAULT_CARDS_PATH,
         "catalog_path": DEFAULT_CATALOG_PATH,
         "queries_path": DEFAULT_QUERIES_PATH,
@@ -168,8 +171,9 @@ def save_uploaded_checklist(uploaded_file) -> Path:
 
 def render_metrics() -> None:
     summaries = summarise_default_outputs()
-    cols = st.columns(7)
+    cols = st.columns(8)
     labels = [
+        ("DB", summaries["app_db"]),
         ("Cards", summaries["cards"]),
         ("Catalog", summaries["catalog"]),
         ("Queries", summaries["queries"]),
@@ -259,6 +263,10 @@ def main() -> None:
         st.session_state["cards_output_path"] = st.text_input(
             "Cards CSV",
             value=st.session_state["cards_output_path"],
+        )
+        st.session_state["app_db_path"] = st.text_input(
+            "SQLite DB",
+            value=st.session_state["app_db_path"],
         )
         st.session_state["catalog_path"] = st.text_input(
             "Catalog CSV",
@@ -428,7 +436,7 @@ def main() -> None:
     st.divider()
     st.subheader("Actions")
     running, pid, scrape_status, scrape_log_tail = scrape_runtime()
-    action_cols = st.columns(5)
+    action_cols = st.columns(6)
     with action_cols[0]:
         if st.button("Extract Cards", use_container_width=True):
             if not st.session_state["checklist_path"]:
@@ -443,7 +451,8 @@ def main() -> None:
         if st.button("Sync Catalog", use_container_width=True):
             command = build_sync_catalog_command(
                 cards_path=st.session_state["cards_output_path"],
-                catalog_path=st.session_state["catalog_path"],
+                db_path=st.session_state["app_db_path"],
+                catalog_export_path=st.session_state["catalog_path"],
                 category=st.session_state["catalog_category"],
                 sport_or_game=st.session_state["catalog_sport_or_game"],
                 year=st.session_state["catalog_year"],
@@ -455,15 +464,24 @@ def main() -> None:
     with action_cols[2]:
         if st.button("Generate Queries", use_container_width=True):
             command = build_generate_queries_from_catalog_command(
-                st.session_state["catalog_path"],
+                st.session_state["app_db_path"],
                 st.session_state["queries_path"],
             )
             run_step("Generate Queries", command)
     with action_cols[3]:
+        if st.button("Refresh State", use_container_width=True):
+            command = build_scrape_state_command(
+                raw_path=st.session_state["raw_output_path"],
+                db_path=st.session_state["app_db_path"],
+                state_export_path=st.session_state["scrape_state_path"],
+            )
+            run_step("Refresh State", command)
+    with action_cols[4]:
         if not running and st.button("Start Scrape", use_container_width=True):
             run_log_path = DEFAULT_BROWSER_RUN_LOG_PATH if st.session_state["scrape_mode"] == "browser" else DEFAULT_HTTP_RUN_LOG_PATH
             command = build_scrape_command(
                 scrape_mode=st.session_state["scrape_mode"],
+                db_path=st.session_state["app_db_path"],
                 queries_path=st.session_state["queries_path"],
                 raw_output_path=st.session_state["raw_output_path"],
                 run_log_path=run_log_path,
@@ -494,13 +512,14 @@ def main() -> None:
             st.success(f"Scrape started in background (pid {pid}).")
         elif running:
             st.button("Start Scrape", use_container_width=True, disabled=True)
-    with action_cols[4]:
+    with action_cols[5]:
         if running:
             if st.button("Stop Scrape", use_container_width=True):
                 request_stop(DEFAULT_SCRAPE_STOP_FILE)
                 st.warning("Stop requested. The scraper will finish its current safe checkpoint and write partial results.")
         elif st.button("Process Results", use_container_width=True):
             command = build_process_command(
+                db_path=st.session_state["app_db_path"],
                 raw_input_path=st.session_state["raw_output_path"],
                 clean_output_path=st.session_state["clean_output_path"],
                 rejects_output_path=st.session_state["rejects_output_path"],

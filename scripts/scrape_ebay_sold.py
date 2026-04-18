@@ -19,6 +19,16 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from catalog_tools import (
+    connect_db,
+    ensure_schema,
+    fetch_existing_raw_state,
+    fetch_query_rows,
+    insert_scrape_run,
+    mark_scrape_attempts,
+    upsert_raw_rows,
+    update_scrape_state_from_raw_rows,
+)
 from scraper_status import build_status_payload, looks_like_challenge, stop_requested, write_status_json
 
 
@@ -161,6 +171,11 @@ def page_looks_like_challenge(page_html: str) -> bool:
     return looks_like_challenge(page_html)
 
 
+def parse_item_location(block: str) -> str:
+    location = extract_first(r'>\s*Located in\s+([^<]+)</span>', block)
+    return clean_text(location)
+
+
 def parse_items_from_html(page_html: str) -> list[dict[str, str]]:
     starts = [m.start() for m in ITEM_BLOCK_RE.finditer(page_html)]
     blocks: list[str] = []
@@ -207,6 +222,7 @@ def parse_items_from_html(page_html: str) -> list[dict[str, str]]:
                 "sold_date": sold_date,
                 "listing_type": listing_format(clean_text(block)),
                 "bid_count": parse_bid_count(clean_text(block)),
+                "item_location": parse_item_location(block),
             }
         )
     return rows
@@ -309,10 +325,11 @@ def overwrite_csv_rows(path: Path, fieldnames: list[str], rows: list[dict[str, s
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Scrape raw sold eBay listing rows from pre-generated queries")
-    parser.add_argument("--queries", required=True, help="queries.csv from generate_queries.py")
-    parser.add_argument("--output", required=True, help="Output raw listings CSV")
+    parser = argparse.ArgumentParser(description="Scrape raw sold eBay listing rows from generated queries")
+    parser.add_argument("--queries", default="", help="Optional queries.csv export from generate_queries.py")
+    parser.add_argument("--output", default="", help="Optional raw listings CSV export")
     parser.add_argument("--run-log", default="data/processed/scrape_run_log.csv", help="Run log CSV")
+    parser.add_argument("--db", default="", help="Optional SQLite database path for primary storage")
     parser.add_argument("--append-existing", action="store_true", help="Append unseen raw rows only")
     parser.add_argument("--limit-queries", type=int, default=0, help="Optional cap on number of queries to run")
     parser.add_argument("--max-pages", type=int, default=3, help="Pages per query; 0 means no page cap")
@@ -369,12 +386,26 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    queries = load_queries(Path(args.queries))
+    output_path = Path(args.output) if args.output.strip() else None
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    conn = None
+    if args.db.strip():
+        conn = connect_db(Path(args.db))
+        ensure_schema(conn)
+
+    if conn is not None:
+        queries = fetch_query_rows(conn, enabled_only=True)
+        if not queries and args.queries.strip():
+            queries = load_queries(Path(args.queries))
+    elif args.queries.strip():
+        queries = load_queries(Path(args.queries))
+    else:
+        raise SystemExit("pass either --db with populated queries or --queries")
+
     if args.limit_queries > 0:
         queries = queries[: args.limit_queries]
-
-    output_path = Path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if args.insecure_skip_tls_verify:
         ssl_context = ssl._create_unverified_context()
@@ -388,7 +419,13 @@ def main() -> None:
     existing_before = 0
     existing_seen: set[tuple[str, str, str, str, str]] = set()
     query_cutoff_map: dict[str, date] = {}
-    if output_path.exists() and (args.append_existing or args.since_last_sold_date):
+    if conn is not None and (args.append_existing or args.since_last_sold_date):
+        existing_before, existing_seen, _latest_existing_sold_date, query_cutoff_map = fetch_existing_raw_state(
+            conn,
+            need_seen=args.append_existing,
+            need_query_cutoffs=args.since_last_sold_date,
+        )
+    elif output_path is not None and output_path.exists() and (args.append_existing or args.since_last_sold_date):
         existing_before, existing_seen, _latest_existing_sold_date, query_cutoff_map = scan_existing_output(
             output_path,
             need_seen=args.append_existing,
@@ -426,6 +463,7 @@ def main() -> None:
         "sold_date",
         "price",
         "shipping",
+        "item_location",
         "listing_type",
         "bid_count",
         "scraped_at_utc",
@@ -470,7 +508,7 @@ def main() -> None:
                 "run_id": run_id,
                 "started_at_utc": scraped_at_utc,
                 "queries_attempted": len(queries),
-                "output": str(output_path),
+                "output": str(output_path) if output_path is not None else "",
                 "run_log": str(Path(args.run_log)),
             }
         )
@@ -479,6 +517,7 @@ def main() -> None:
 
     emit_status("running", stage="initializing")
     out_rows: list[dict[str, str]] = []
+    db_rows_written: list[dict[str, str]] = []
     processed_queries = 0
     flushed_new_rows = 0
     seen_global = set(existing_seen)
@@ -589,6 +628,7 @@ def main() -> None:
                         "sold_date": item["sold_date"],
                         "price": item["price"],
                         "shipping": item["shipping"],
+                        "item_location": item["item_location"],
                         "listing_type": item["listing_type"],
                         "bid_count": item["bid_count"],
                         "scraped_at_utc": scraped_at_utc,
@@ -619,7 +659,7 @@ def main() -> None:
         return i, query_row, deduped, local_stats
 
     def process_query_result(i: int, query_row: dict[str, str], deduped: list[dict[str, str]], local_stats: dict[str, int]) -> None:
-        nonlocal processed_queries, flushed_new_rows, out_rows
+        nonlocal processed_queries, flushed_new_rows, out_rows, db_rows_written
         processed_queries += 1
         for key, value in local_stats.items():
             run_stats[key] = int(run_stats.get(key, 0)) + value
@@ -656,12 +696,14 @@ def main() -> None:
         )
         print(f"[{i}/{len(queries)}] {query_row['query_id']} -> {len(deduped)} raw rows")
         if args.checkpoint_every_queries > 0 and processed_queries % args.checkpoint_every_queries == 0:
-            if args.append_existing and out_rows:
+            if args.append_existing and out_rows and output_path is not None:
+                db_rows_written.extend(out_rows)
                 append_csv_rows(output_path, fieldnames, out_rows)
                 flushed_new_rows += len(out_rows)
                 out_rows = []
                 print(f"checkpoint appended {flushed_new_rows} new rows -> {output_path}")
-            elif not args.append_existing:
+            elif not args.append_existing and output_path is not None:
+                db_rows_written = list(out_rows)
                 overwrite_csv_rows(output_path, fieldnames, out_rows)
                 print(f"checkpoint wrote {len(out_rows)} rows -> {output_path}")
             emit_status(
@@ -693,17 +735,22 @@ def main() -> None:
             rows_after_dedupe_this_run=int(run_stats["rows_after_dedupe_this_run"]),
         )
 
-    if args.append_existing:
+    written_rows = list(db_rows_written) + list(out_rows)
+    if args.append_existing and output_path is not None:
         append_csv_rows(output_path, fieldnames, out_rows)
         appended_total = flushed_new_rows + len(out_rows)
         run_stats["existing_rows_before_append"] = existing_before
         run_stats["new_unique_appended"] = appended_total
         run_stats["rows_written_total"] = existing_before + appended_total
-    else:
+    elif not args.append_existing and output_path is not None:
         overwrite_csv_rows(output_path, fieldnames, out_rows)
         run_stats["existing_rows_before_append"] = 0
         run_stats["new_unique_appended"] = len(out_rows)
         run_stats["rows_written_total"] = len(out_rows)
+    else:
+        run_stats["existing_rows_before_append"] = existing_before
+        run_stats["new_unique_appended"] = flushed_new_rows + len(out_rows) if args.append_existing else len(out_rows)
+        run_stats["rows_written_total"] = existing_before + int(run_stats["new_unique_appended"]) if args.append_existing else len(out_rows)
 
     quality_flags: list[str] = []
     if int(run_stats["queries_attempted"]) > 0:
@@ -760,6 +807,14 @@ def main() -> None:
             writer.writeheader()
         writer.writerow({key: run_stats.get(key, "") for key in log_fields})
 
+    if conn is not None:
+        run_item_ids = [(row.get("query_id") or "").strip() for row in queries]
+        mark_scrape_attempts(conn, item_ids=[item_id for item_id in run_item_ids if item_id], run_id=run_id, scraped_at_utc=run_stats["finished_at_utc"], status="ok" if not interrupted else "interrupted")
+        if written_rows:
+            upsert_raw_rows(conn, written_rows, run_id=run_id)
+            update_scrape_state_from_raw_rows(conn, rows=written_rows, run_id=run_id, scraped_at_utc=run_stats["finished_at_utc"])
+        insert_scrape_run(conn, run_stats, component="scrape_ebay_sold_http")
+
     emit_status(
         "completed" if not interrupted else "interrupted",
         finished_at_utc=run_stats["finished_at_utc"],
@@ -769,7 +824,10 @@ def main() -> None:
         quality_flags=run_stats["quality_flags"],
     )
 
-    print(f"wrote {run_stats['rows_written_total']} rows -> {output_path}")
+    if output_path is not None:
+        print(f"wrote {run_stats['rows_written_total']} rows -> {output_path}")
+    elif conn is not None:
+        print(f"wrote {run_stats['rows_written_total']} rows -> {args.db}")
     if interrupted:
         print("run_interrupted=1")
     if run_stats["quality_flags"]:

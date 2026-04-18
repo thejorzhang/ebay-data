@@ -5,8 +5,10 @@ import argparse
 import csv
 import html
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
+from catalog_tools import connect_db, ensure_schema, read_csv_rows, replace_processed_tables
 
 SERIAL_RE = re.compile(r"(?<!\d)(\d{1,4})\s*/\s*(\d{1,5})(?!\d)")
 DEFAULT_EXCLUDE_PHRASES = [
@@ -155,6 +157,21 @@ def load_rows(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(f))
 
 
+def load_rows_from_db(db_path: Path) -> list[dict[str, str]]:
+    conn = connect_db(db_path)
+    ensure_schema(conn)
+    rows = conn.execute(
+        """
+        SELECT source, query_id, query_text, query_variant, card_key, card_no, player, set_name, page,
+               position_on_page, title, listing_id, sold_date, price, shipping, item_location, listing_type, bid_count,
+               scraped_at_utc, url
+        FROM raw_listings
+        ORDER BY sold_date DESC, scraped_at_utc DESC
+        """
+    ).fetchall()
+    return [{key: ("" if row[key] is None else str(row[key])) for key in row.keys()} for row in rows]
+
+
 def clean_text(value: str) -> str:
     value = html.unescape(value or "")
     value = re.sub(r"\s+", " ", value)
@@ -261,8 +278,9 @@ def write_csv(path: Path, rows: list[dict[str, str]], fieldnames: list[str]) -> 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Filter and classify raw scraped listing rows")
-    parser.add_argument("--input", required=True, help="Raw listings CSV from scrape_ebay_sold.py")
-    parser.add_argument("--output", required=True, help="Output cleaned comps CSV")
+    parser.add_argument("--input", default="", help="Raw listings CSV from scrape_ebay_sold.py")
+    parser.add_argument("--db", default="", help="Optional SQLite database path for raw/processed storage")
+    parser.add_argument("--output", default="", help="Optional output cleaned comps CSV")
     parser.add_argument("--rejects-output", default="", help="Optional CSV for rejected rows")
     parser.add_argument("--exclude-graded", action="store_true", default=True)
     parser.add_argument("--exclude-lots", action="store_true", default=True)
@@ -289,7 +307,12 @@ def main() -> None:
         args.exclude_lots = False
 
     exclude_phrases = [f" {part.strip().lower()} " for part in args.exclude_phrases.split(",") if part.strip()]
-    input_rows = load_rows(Path(args.input))
+    if args.db.strip():
+        input_rows = load_rows_from_db(Path(args.db))
+    elif args.input.strip():
+        input_rows = load_rows(Path(args.input))
+    else:
+        raise SystemExit("pass either --input or --db")
     kept: list[dict[str, str]] = []
     rejects: list[dict[str, str]] = []
     seen = set()
@@ -341,6 +364,7 @@ def main() -> None:
                             "sold_date": row.get("sold_date", ""),
                             "price": row.get("price", ""),
                             "shipping": row.get("shipping", ""),
+                            "item_location": row.get("item_location", ""),
                             "total_price": f"{(price or 0.0) + (shipping or 0.0):.2f}" if price is not None else "",
                             "listing_type": listing_type,
                             "is_auction": "1" if listing_type == "auction" else "0",
@@ -373,6 +397,7 @@ def main() -> None:
         "sold_date",
         "price",
         "shipping",
+        "item_location",
         "total_price",
         "listing_type",
         "is_auction",
@@ -384,13 +409,27 @@ def main() -> None:
         "scraped_at_utc",
         "url",
     ]
-    write_csv(Path(args.output), kept, keep_fields)
+    if args.output:
+        write_csv(Path(args.output), kept, keep_fields)
 
     if args.rejects_output:
         reject_fields = list(input_rows[0].keys()) + ["reject_reason"] if input_rows else ["reject_reason"]
         write_csv(Path(args.rejects_output), rejects, reject_fields)
 
-    print(f"wrote {len(kept)} cleaned rows -> {args.output}")
+    if args.db.strip():
+        conn = connect_db(Path(args.db))
+        ensure_schema(conn)
+        replace_processed_tables(
+            conn,
+            kept_rows=kept,
+            rejected_rows=rejects,
+            processed_at_utc=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        )
+
+    if args.output:
+        print(f"wrote {len(kept)} cleaned rows -> {args.output}")
+    elif args.db.strip():
+        print(f"wrote {len(kept)} cleaned rows -> {args.db}")
     if args.rejects_output:
         print(f"wrote {len(rejects)} rejected rows -> {args.rejects_output}")
 

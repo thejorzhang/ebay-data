@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from dashboard.config import (
+    DEFAULT_APP_DB_PATH,
     DEFAULT_BROWSER_RUN_LOG_PATH,
     DEFAULT_HTTP_RUN_LOG_PATH,
     DEFAULT_SCRAPE_CONSOLE_LOG,
@@ -92,11 +93,11 @@ def build_generate_queries_command(cards_path: str, queries_output: str) -> list
     )
 
 
-def build_generate_queries_from_catalog_command(catalog_path: str, queries_output: str) -> list[str]:
+def build_generate_queries_from_catalog_command(db_path: str, queries_output: str) -> list[str]:
     return _python_script(
         "scripts/generate_queries.py",
-        "--catalog",
-        catalog_path,
+        "--db",
+        db_path,
         "--output",
         queries_output,
     )
@@ -105,7 +106,8 @@ def build_generate_queries_from_catalog_command(catalog_path: str, queries_outpu
 def build_sync_catalog_command(
     *,
     cards_path: str,
-    catalog_path: str,
+    db_path: str,
+    catalog_export_path: str,
     category: str,
     sport_or_game: str,
     year: str,
@@ -117,8 +119,10 @@ def build_sync_catalog_command(
         "scripts/sync_catalog.py",
         "--cards",
         cards_path,
+        "--db",
+        db_path,
         "--catalog",
-        catalog_path,
+        catalog_export_path,
         "--category",
         category,
         "--sport-or-game",
@@ -134,9 +138,23 @@ def build_sync_catalog_command(
     )
 
 
+def build_scrape_state_command(*, raw_path: str, db_path: str, state_export_path: str) -> list[str]:
+    command = _python_script(
+        "scripts/build_scrape_state.py",
+        "--db",
+        db_path,
+        "--state",
+        state_export_path,
+    )
+    if raw_path:
+        command.extend(["--raw", raw_path])
+    return command
+
+
 def build_scrape_command(
     *,
     scrape_mode: str,
+    db_path: str,
     queries_path: str,
     raw_output_path: str,
     run_log_path: str,
@@ -212,8 +230,8 @@ def build_scrape_command(
 
     command = _python_script(
         "scripts/scrape_ebay_sold.py",
-        "--queries",
-        queries_path,
+        "--db",
+        db_path,
         "--output",
         raw_output_path,
         "--run-log",
@@ -223,6 +241,8 @@ def build_scrape_command(
         "--listing-mode",
         listing_mode,
     )
+    if queries_path:
+        command.extend(["--queries", queries_path])
     if status_json:
         command.extend(["--status-json", status_json])
     if stop_file:
@@ -240,6 +260,7 @@ def build_scrape_command(
 
 def build_process_command(
     *,
+    db_path: str,
     raw_input_path: str,
     clean_output_path: str,
     rejects_output_path: str,
@@ -247,11 +268,13 @@ def build_process_command(
 ) -> list[str]:
     command = _python_script(
         "scripts/process_raw_listings.py",
-        "--input",
-        raw_input_path,
-        "--output",
-        clean_output_path,
+        "--db",
+        db_path,
     )
+    if raw_input_path:
+        command.extend(["--input", raw_input_path])
+    if clean_output_path:
+        command.extend(["--output", clean_output_path])
     if rejects_output_path:
         command.extend(["--rejects-output", rejects_output_path])
     if listing_mode != "both":
@@ -377,6 +400,7 @@ def cleanup_runtime_files(
 
 def summarise_default_outputs() -> dict[str, FileSummary]:
     from dashboard.config import (
+        DEFAULT_APP_DB_PATH,
         DEFAULT_BROWSER_RUN_LOG_PATH,
         DEFAULT_CARDS_PATH,
         DEFAULT_CATALOG_PATH,
@@ -388,6 +412,7 @@ def summarise_default_outputs() -> dict[str, FileSummary]:
     )
 
     return {
+        "app_db": summarize_file(DEFAULT_APP_DB_PATH),
         "cards": summarize_file(DEFAULT_CARDS_PATH),
         "catalog": summarize_file(DEFAULT_CATALOG_PATH),
         "queries": summarize_file(DEFAULT_QUERIES_PATH),

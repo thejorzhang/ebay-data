@@ -5,25 +5,60 @@ import argparse
 from collections import Counter
 from pathlib import Path
 
-from catalog_tools import SCRAPE_STATE_FIELDS, parse_sold_date, read_csv_rows, write_csv_rows
+from catalog_tools import (
+    RAW_LISTINGS_TABLE,
+    SCRAPE_STATE_FIELDS,
+    connect_db,
+    ensure_schema,
+    fetch_catalog_rows,
+    fetch_scrape_state_rows,
+    parse_sold_date,
+    read_csv_rows,
+    upsert_scrape_state_rows,
+    write_csv_rows,
+)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build or refresh scrape_state.csv from raw scrape output")
-    parser.add_argument("--raw", required=True, help="Raw scrape CSV input")
-    parser.add_argument("--state", required=True, help="Scrape state CSV output")
-    parser.add_argument("--catalog", default="", help="Optional catalog CSV to seed never-run rows")
+    parser.add_argument("--raw", default="", help="Optional raw scrape CSV input")
+    parser.add_argument("--db", required=True, help="SQLite database path for catalog/state")
+    parser.add_argument("--state", default="", help="Optional scrape state CSV export")
+    parser.add_argument("--catalog", default="", help="Optional catalog CSV to seed never-run rows when DB is empty")
     parser.add_argument("--id-column", default="query_id", help="Column in raw rows used to identify tracked items")
     args = parser.parse_args()
 
-    raw_rows = read_csv_rows(Path(args.raw))
+    db_path = Path(args.db)
+    conn = connect_db(db_path)
+    ensure_schema(conn)
+
+    if args.raw.strip():
+        raw_rows = read_csv_rows(Path(args.raw))
+    else:
+        raw_rows = [
+            {key: ("" if row[key] is None else str(row[key])) for key in row.keys()}
+            for row in conn.execute(
+                f"""
+                SELECT query_id, set_name, card_no, player, sold_date, scraped_at_utc
+                FROM {RAW_LISTINGS_TABLE}
+                """
+            ).fetchall()
+        ]
+
     state_by_id: dict[str, dict[str, str]] = {}
     counts = Counter()
+    legacy_id_to_key: dict[str, tuple[str, str, str]] = {}
 
     for row in raw_rows:
         item_id = (row.get(args.id_column) or "").strip()
         if not item_id:
             continue
+        if item_id not in legacy_id_to_key:
+            legacy_id_to_key[item_id] = (
+                (row.get("set_name") or "").strip().lower(),
+                (row.get("card_no") or "").strip().lower(),
+                (row.get("player") or "").strip().lower(),
+            )
         counts[item_id] += 1
         sold = parse_sold_date(row.get("sold_date", ""))
         sold_text = sold.isoformat() if sold else ""
@@ -71,8 +106,39 @@ def main() -> None:
                 }
 
     out_rows = sorted(state_by_id.values(), key=lambda row: row.get("item_id", ""))
-    write_csv_rows(Path(args.state), SCRAPE_STATE_FIELDS, out_rows)
-    print(f"wrote {len(out_rows)} scrape state rows -> {args.state}")
+    catalog_rows = fetch_catalog_rows(conn, enabled_only=False)
+    known_ids = {row["item_id"] for row in catalog_rows}
+    legacy_key_to_item_id = {
+        (
+            (row.get("set_name") or "").strip().lower(),
+            (row.get("card_no") or "").strip().lower(),
+            (row.get("subject_name") or "").strip().lower(),
+        ): row["item_id"]
+        for row in catalog_rows
+    }
+    filtered_rows: list[dict[str, str]] = []
+    migrated_legacy = 0
+    for row in out_rows:
+        item_id = row["item_id"]
+        if item_id in known_ids:
+            filtered_rows.append(row)
+            continue
+        legacy_key = legacy_id_to_key.get(item_id, ("", "", ""))
+        mapped_item_id = legacy_key_to_item_id.get(legacy_key)
+        if mapped_item_id:
+            migrated = dict(row)
+            migrated["item_id"] = mapped_item_id
+            filtered_rows.append(migrated)
+            migrated_legacy += 1
+    skipped_unknown = len(out_rows) - len(filtered_rows)
+    upsert_scrape_state_rows(conn, filtered_rows)
+    export_rows = fetch_scrape_state_rows(conn)
+    if args.state:
+        write_csv_rows(Path(args.state), SCRAPE_STATE_FIELDS, export_rows)
+    print(
+        f"wrote {len(export_rows)} scrape state rows -> {db_path} "
+        f"migrated_legacy={migrated_legacy} skipped_unknown={skipped_unknown}"
+    )
 
 
 if __name__ == "__main__":
