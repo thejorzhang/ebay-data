@@ -1,0 +1,2 @@
+run_id,started_at_utc,finished_at_utc,queries_attempted,queries_with_rows,zero_row_queries,pages_fetched,page_errors,dns_errors,challenge_like_pages,tls_fallback_used,tls_verify_errors,parsed_items,dropped_old_date,rows_after_dedupe_this_run,existing_rows_before_append,new_unique_appended,rows_written_total,quality_flags,cutoff_mode,per_query_cutoffs_active
+20260405T184606Z,2026-04-05T18:46:06+00:00,2026-04-05T18:46:08+00:00,1,1,0,1,0,0,0,1,1,240,0,240,0,240,240,,per_query,1
